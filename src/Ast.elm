@@ -492,6 +492,21 @@ decoder =
     D.lazy (always decodeHelp)
 
 
+{-| decode a value, skipping any `optional` wrappers around it (see `nonoptional` in decodeHelp)
+-}
+stripOptionals : Decoder Value
+stripOptionals =
+    D.field "type" D.string
+        |> D.andThen
+            (\str ->
+                if str == "optional" then
+                    D.at [ "def", "innerType" ] (D.lazy (\_ -> stripOptionals))
+
+                else
+                    decoder
+            )
+
+
 decodeHelp : Decoder Value
 decodeHelp =
     D.oneOf
@@ -562,19 +577,11 @@ decodeHelp =
                             D.succeed SBigInt
 
                         "nonoptional" ->
-                            D.at [ "def", "innerType", "type" ] D.string
-                                |> D.andThen
-                                    (\str ->
-                                        if str == "optional" then
-                                            -- `.optional().nonoptional()` cancels out: skip both wrappers
-                                            D.at [ "def", "innerType", "def", "innerType" ] decoder
-
-                                        else
-                                            -- a standalone `.nonoptional()` only asserts presence; the
-                                            -- wire type is its inner type, so unwrap transparently (as
-                                            -- default/nullable/optional do above)
-                                            D.at [ "def", "innerType" ] decoder
-                                    )
+                            -- `.nonoptional()` asserts presence, so it cancels EVERY `optional`
+                            -- directly beneath it, not just one: `.required()` over a field that was
+                            -- already optional twice serializes as nonoptional(optional(optional(T))).
+                            -- a standalone `.nonoptional()` just unwraps to its inner type.
+                            D.at [ "def", "innerType" ] stripOptionals
 
                         "optional" ->
                             D.map SOptional <|

@@ -18,6 +18,18 @@ suite =
             \() ->
                 D.decodeString Ast.decoder """{"def":{"innerType":{"def":{"type":"string"},"format":null,"maxLength":null,"minLength":null,"type":"string"},"type":"optional"},"type":"optional"}"""
                     |> Expect.equal (Ok (SOptional SString))
+        , test "a bare nonoptional unwraps to its inner type" <|
+            \() ->
+                D.decodeString Ast.decoder """{"def":{"type":"nonoptional","innerType":{"def":{"type":"number","checks":[]},"type":"number","isInt":false}},"type":"nonoptional"}"""
+                    |> Expect.equal (Ok SFloat)
+        , test "nonoptional cancels a single optional" <|
+            \() ->
+                D.decodeString Ast.decoder """{"def":{"type":"nonoptional","innerType":{"def":{"type":"optional","innerType":{"def":{"type":"number","checks":[]},"type":"number","isInt":false}},"type":"optional"}},"type":"nonoptional"}"""
+                    |> Expect.equal (Ok SFloat)
+        , test "nonoptional cancels every nested optional (.required() over a doubly-optional field)" <|
+            \() ->
+                D.decodeString Ast.decoder """{"def":{"type":"nonoptional","innerType":{"def":{"type":"optional","innerType":{"def":{"type":"optional","innerType":{"def":{"type":"number","checks":[]},"type":"number","isInt":false}},"type":"optional"}},"type":"optional"}},"type":"nonoptional"}"""
+                    |> Expect.equal (Ok SFloat)
         , test "should decode a simple object OK" <|
             \() ->
                 D.decodeString Ast.decoder """{"def":{"shape":{"name":{"def":{"type":"string"},"format":null,"maxLength":null,"minLength":null,"type":"string"}},"type":"object"},"type":"object"}"""
