@@ -30,7 +30,7 @@
   "dependencies": {
     "elm": "0.19.1-6",
     "elm-codegen": "^0.6.3",
-    "typescript": "^5.9.3",
+    "typescript": "^7.0.2",
     "zod": "^4.3.6"
   }
 }

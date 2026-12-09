@@ -4,6 +4,7 @@
     "lib": ["esnext", "dom", "dom.iterable"],
     "module": "nodenext",
     "target": "esnext",
+    "types": ["node"],
     "declaration": true,
     "declarationMap": true,
     "outDir": "dist",
