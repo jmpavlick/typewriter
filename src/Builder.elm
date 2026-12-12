@@ -23,6 +23,7 @@ import Gen.Json.Encode as GE
 import Gen.Maybe
 import Gen.Set
 import Gen.Time
+import Gen.Time.Ext
 import Gen.Tuple
 import Gen.Url
 import Gen.Url.Ext
@@ -982,7 +983,7 @@ decoderExprAttrs table =
     , Ast.onNaN Gen.Javascript.nanDecoder
     , Ast.onBigInt Gen.BigInt.Ext.decoder
     , Ast.onUrl Gen.Url.Ext.decoder
-    , Ast.onDateTime Gen.Iso8601.decoder
+    , Ast.onDateTime Gen.Time.Ext.decoder
     , Ast.onIsoDate Gen.Date.Ext.decoder
     , Ast.onIsoTime Gen.Hour.Ext.decoder
 

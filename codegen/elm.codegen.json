@@ -20,7 +20,8 @@
             "lib/Javascript.elm",
             "lib/Date/Ext.elm",
             "lib/Date/Ext.elm",
-            "lib/Hour/Ext.elm"
+            "lib/Hour/Ext.elm",
+            "lib/Time/Ext.elm"
         ]
     }
 }
