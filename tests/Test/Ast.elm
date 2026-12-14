@@ -202,4 +202,32 @@ suite =
                                 )
                             )
                         )
+        , test "should decode a union of literal-led tuples as a tagged union, keying each variant's payload by its tag" <|
+            \() ->
+                -- z.union([ z.tuple([ z.literal("Moved"), z.string(), z.boolean() ]), z.tuple([ z.literal("SignedOut") ]) ])
+                D.decodeString Ast.decoder """{"def":{"type":"union","options":[{"def":{"type":"tuple","items":[{"def":{"type":"literal","values":["Moved"]},"type":"literal"},{"def":{"type":"string"},"type":"string"},{"def":{"type":"boolean"},"type":"boolean"}],"rest":null},"type":"tuple"},{"def":{"type":"tuple","items":[{"def":{"type":"literal","values":["SignedOut"]},"type":"literal"}],"rest":null},"type":"tuple"}]},"type":"union"}"""
+                    |> Expect.equal
+                        (Ok
+                            (STaggedUnion
+                                (Dict.fromList
+                                    [ ( "Moved", [ SString, SBool ] )
+                                    , ( "SignedOut", [] )
+                                    ]
+                                )
+                            )
+                        )
+        , test "should NOT tag a union of tuples that share a leading literal — stays a plain union" <|
+            \() ->
+                -- z.union([ z.tuple([ z.literal("a"), z.string() ]), z.tuple([ z.literal("a"), z.boolean() ]) ])
+                D.decodeString Ast.decoder """{"def":{"type":"union","options":[{"def":{"type":"tuple","items":[{"def":{"type":"literal","values":["a"]},"type":"literal"},{"def":{"type":"string"},"type":"string"}],"rest":null},"type":"tuple"},{"def":{"type":"tuple","items":[{"def":{"type":"literal","values":["a"]},"type":"literal"},{"def":{"type":"boolean"},"type":"boolean"}],"rest":null},"type":"tuple"}]},"type":"union"}"""
+                    |> Expect.equal
+                        (Ok
+                            (SUnion
+                                (Dict.fromList
+                                    [ ( "Variant0", [ STuple [ SUnion (Dict.fromList [ ( "A", [ SLiteralString "a" ] ) ]), SString ] ] )
+                                    , ( "Variant1", [ STuple [ SUnion (Dict.fromList [ ( "A", [ SLiteralString "a" ] ) ]), SBool ] ] )
+                                    ]
+                                )
+                            )
+                        )
         ]

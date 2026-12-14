@@ -325,6 +325,20 @@ export const notification = z.object({
   ]),
 })
 
+// a tagged-tuple union: a z.union of z.tuples that each lead with a distinct z.literal. the literal
+// is the constructor, the rest of the tuple its positional arguments (none, one, or several)
+export const taggedTupleUnion = z.union([
+  z.tuple([z.literal("GotItems"), z.array(z.object({ id: z.int(), name: z.string() }))]),
+  z.tuple([z.literal("Moved"), z.int(), z.int()]),
+  z.tuple([z.literal("SignedOut")]),
+])
+
+// the same shape nested in an object field: hoisted to its own type, constructors prefixed
+export const taggedTupleInObject = z.object({
+  id: z.string(),
+  event: z.union([z.tuple([z.literal("Opened"), z.string()]), z.tuple([z.literal("Closed")])]),
+})
+
 // a PLAIN z.union of objects — no declared discriminator, but every option carries a required
 // single-string-literal `__typename` (graphql codegen's union-selection shape, verbatim from
 // contentful's CallToAction targetLocation). Typewriter infers the discriminator and generates

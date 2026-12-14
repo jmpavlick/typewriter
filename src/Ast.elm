@@ -9,7 +9,7 @@ module Ast exposing
     , onUnimplemented
     , onOptional, onNullable
     , onArray, onTuple, onSet, onRecord, onObject
-    , onUnion, onDiscriminatedUnion
+    , onUnion, onDiscriminatedUnion, onTaggedUnion
     , onLiteralBool, onLiteralInt, onLiteralString, onNullableOrOptionalFlat, optPara, para
     )
 
@@ -97,6 +97,7 @@ type Value
     | SObject (Dict String Value)
     | SUnion (Dict String (List Value))
     | SDiscriminatedUnion { discriminator : String, variants : Dict String Value }
+    | STaggedUnion (Dict String (List Value))
     | SLiteralString String
     | SLiteralInt Int
     | SLiteralBool Bool
@@ -134,6 +135,7 @@ type alias Props a =
     , sObject : Dict String Value -> Dict String a -> a
     , sUnion : Dict String (List Value) -> Dict String (List a) -> a
     , sDiscriminatedUnion : { discriminator : String, variants : Dict String Value } -> Dict String a -> a
+    , sTaggedUnion : Dict String (List Value) -> Dict String (List a) -> a
     , sUnimplemented : String -> a
     }
 
@@ -227,6 +229,9 @@ para props value =
         SDiscriminatedUnion du ->
             props.sDiscriminatedUnion du (Dict.map (\_ v -> para props v) du.variants)
 
+        STaggedUnion variants ->
+            props.sTaggedUnion variants (Dict.map (\_ args -> List.map (para props) args) variants)
+
         SUnimplemented str ->
             props.sUnimplemented str
 
@@ -276,6 +281,7 @@ optPara attrs =
             , sObject = \_ _ -> Nothing
             , sUnion = \_ _ -> Nothing
             , sDiscriminatedUnion = \_ _ -> Nothing
+            , sTaggedUnion = \_ _ -> Nothing
             , sUnimplemented = \_ -> Nothing
             }
     in
@@ -477,6 +483,12 @@ onDiscriminatedUnion fn base =
 
 
 {-| -}
+onTaggedUnion : (Dict String (List Value) -> Dict String (List (Maybe a)) -> Maybe a) -> Attr a
+onTaggedUnion fn base =
+    { base | sTaggedUnion = fn }
+
+
+{-| -}
 onUnimplemented : (String -> Maybe a) -> Attr a
 onUnimplemented fn base =
     { base | sUnimplemented = fn }
@@ -628,7 +640,9 @@ decodeHelp =
                                             (D.at ["def", "valueType"] decoder)
 
                                     else
-                                        D.fail "Currently, only string-keyed and enum-keyed records are supported (sorry, i'll get to it)"
+                                        -- degrade, don't fail: a failed decode here fails the whole flags decode,
+                                        -- and elm-codegen exits the process over it
+                                        D.succeed (SUnimplemented "record (keys other than string or enum)")
                                 )
                                 (D.at [ "def", "keyType", "type" ] D.string)
 
@@ -649,7 +663,7 @@ decodeHelp =
                                         D.map SRecord <| D.at [ "def", "valueType" ] decoder
 
                                     else
-                                        D.fail "Currently, only string-keyed maps are supported"
+                                        D.succeed (SUnimplemented "map (non-string keys)")
                                 )
                                 (D.at [ "def", "keyType", "type" ] D.string)
 
@@ -671,7 +685,7 @@ decodeHelp =
                                 -- each option is itself a schema; literal/enum options decode to `SUnion`,
                                 -- so a union of literals flattens cleanly into one variant dict.
                                 -- object/structural options are kept (positionally keyed) but are not yet
-                                -- code-generable — the Builder degrades those to the error module.
+                                -- code-generable — the Builder reports those as errors.
                                 optionToVariants : Int -> Value -> List ( String, List Value )
                                 optionToVariants i option =
                                     case option of
@@ -717,7 +731,7 @@ decodeHelp =
                                 -- sitting right there: a prop that is a required single-string-literal in
                                 -- every option (graphql codegen's `__typename: z.literal(...)` is exactly
                                 -- this shape). Infer it and take the discriminated path — same variants,
-                                -- same codegen — instead of degrading to the error module.
+                                -- same codegen — instead of being reported as an error.
                                 inferredDiscriminatedUnionDecoder =
                                     D.at [ "def", "options" ] (D.list decoder)
                                         |> D.andThen
@@ -737,12 +751,25 @@ decodeHelp =
                                                     |> Maybe.map D.succeed
                                                     |> Maybe.withDefault (D.fail "no single-literal prop discriminates every option")
                                             )
+
+                                -- a z.union of z.tuples that each lead with a distinct string literal:
+                                -- `["GotItems", items] | ["SignedOut"]`. the literal is the tag, the rest
+                                -- of the tuple is that variant's positional payload.
+                                taggedUnionDecoder =
+                                    D.at [ "def", "options" ] (D.list decoder)
+                                        |> D.andThen
+                                            (\options ->
+                                                extractTaggedVariants options
+                                                    |> Maybe.map (STaggedUnion >> D.succeed)
+                                                    |> Maybe.withDefault (D.fail "options aren't all tuples led by a distinct string literal")
+                                            )
                             in
                             -- guard: unsupported union shapes degrade to SUnimplemented rather than
                             -- hard-failing the whole file's decode
                             D.oneOf
                                 [ discriminatedUnionDecoder
                                 , inferredDiscriminatedUnionDecoder
+                                , taggedUnionDecoder
                                 , plainUnionDecoder
                                 , D.succeed (SUnimplemented "union (unsupported shape)")
                                 ]
@@ -889,6 +916,43 @@ inferDiscriminator options =
 
                         else
                             List.head candidates
+            )
+
+
+{-| the variants of a tagged-tuple union, keyed by tag wire value: every option must be a tuple whose
+first item is a single string literal, and no two options may share a tag (the dict would silently
+drop one). an empty option list is not a union of anything.
+-}
+extractTaggedVariants : List Value -> Maybe (Dict String (List Value))
+extractTaggedVariants options =
+    let
+        toEntry : Value -> Maybe ( String, List Value )
+        toEntry option =
+            case option of
+                STuple ((SUnion head) :: payload) ->
+                    case Dict.values head of
+                        [ [ SLiteralString wire ] ] ->
+                            Just ( wire, payload )
+
+                        _ ->
+                            Nothing
+
+                _ ->
+                    Nothing
+    in
+    options
+        |> List.foldr (\option acc -> Maybe.map2 (::) (toEntry option) acc) (Just [])
+        |> Maybe.andThen
+            (\entries ->
+                let
+                    variants =
+                        Dict.fromList entries
+                in
+                if List.isEmpty entries || Dict.size variants /= List.length entries then
+                    Nothing
+
+                else
+                    Just variants
             )
 
 

@@ -4,7 +4,15 @@ import z from "zod"
 import * as path from "path"
 import { fileURLToPath } from "url"
 import { type ConfigParams, packageRoot, toConfig } from "../src/config.js"
-import { manifest, toElmModuleSegment, toRunPropsEntries, toSerializable } from "../src/main.js"
+import {
+  manifest,
+  schemaVersionOf,
+  toElmModuleName,
+  toElmModuleSegment,
+  toRunPropsEntries,
+  toSchemaVersionsModule,
+  toSerializable,
+} from "../src/main.js"
 import corpus from "./corpus.config.js"
 
 // the package root, derived the same way config.ts derives it — tests/ → ..
@@ -159,3 +167,99 @@ for (const [input, expected] of [
     assert.equal(toElmModuleSegment(input), expected)
   })
 }
+
+// a schema's version is the wire contract: it moves when the shape moves, and only then
+const versionOf = (schema: z.ZodType) => schemaVersionOf(toSerializable({ schema }))
+
+test("schemaVersionOf is the same for the same shape with fields in any order, at any depth", () => {
+  const a = z.object({ id: z.string(), inner: z.object({ x: z.number(), y: z.boolean() }) })
+  const b = z.object({ inner: z.object({ y: z.boolean(), x: z.number() }), id: z.string() })
+  assert.equal(versionOf(a), versionOf(b))
+})
+
+test.describe("schemaVersionOf moves when the shape on the wire moves", () => {
+  const base = z.object({ id: z.string(), inner: z.object({ x: z.number() }) })
+  for (const [why, changed] of [
+    ["a field's type changed", z.object({ id: z.number(), inner: z.object({ x: z.number() }) })],
+    ["a nested field became optional", z.object({ id: z.string(), inner: z.object({ x: z.number().optional() }) })],
+    ["a field was added", z.object({ id: z.string(), inner: z.object({ x: z.number() }), more: z.string() })],
+    ["a field was renamed", z.object({ key: z.string(), inner: z.object({ x: z.number() }) })],
+  ] as const) {
+    test(why, () => assert.notEqual(versionOf(changed), versionOf(base)))
+  }
+})
+
+test.describe("schemaVersionOf ignores what a consumer assigned onto a schema", () => {
+  const page = () => z.object({ id: z.string(), hours: z.array(z.object({ day: z.number() })) })
+  const bare = page()
+
+  test("on the schema itself, including a decoration that points back at it", () => {
+    const schema = page()
+    const decorated = Object.assign(schema, {
+      topic: { name: "page", schema: z.tuple([z.literal("Published"), schema]) },
+      Id: z.string(),
+      LABEL: "page",
+    })
+    assert.equal(versionOf(decorated), versionOf(bare))
+  })
+
+  test("on a schema nested inside it", () => {
+    const day = Object.assign(z.object({ day: z.number() }), { Day: z.number(), _: { from: () => 1 } })
+    const decorated = z.object({ id: z.string(), hours: z.array(day) })
+    assert.equal(versionOf(decorated), versionOf(bare))
+  })
+
+  test("and still moves when the decorated schema's own shape moves", () => {
+    const changed = Object.assign(z.object({ id: z.number(), hours: z.array(z.object({ day: z.number() })) }), {
+      LABEL: "page",
+    })
+    assert.notEqual(versionOf(changed), versionOf(bare))
+  })
+})
+
+test("toSerializable leaves a schema's decorations out, and keeps everything zod put on it", () => {
+  const bare = toSerializable({ s: z.object({ n: z.number().int(), e: z.enum(["a", "b"]) }) })
+  const decorated = toSerializable({
+    s: Object.assign(z.object({ n: z.number().int(), e: z.enum(["a", "b"]) }), { topic: { name: "t" } }),
+  })
+  assert.deepEqual(decorated, bare)
+  assert.equal((bare as any).s.def.shape.n.isInt, true)
+  assert.deepEqual((bare as any).s.def.shape.e.options, ["a", "b"])
+})
+
+test("schemaVersionOf ignores a default's value: the decoder never reads it", async () => {
+  // zod evaluates a default function each time the schema is serialized
+  const stamped = z.object({ at: z.iso.datetime().default(() => new Date().toISOString()) })
+  const first = versionOf(stamped)
+  await new Promise((resolve) => setTimeout(resolve, 5))
+  assert.equal(versionOf(stamped), first)
+  assert.equal(versionOf(z.object({ n: z.number().default(1) })), versionOf(z.object({ n: z.number().default(2) })))
+  assert.notEqual(versionOf(z.object({ n: z.number().default(1) })), versionOf(z.object({ n: z.string().default("1") })))
+})
+
+test("schemaVersionOf is 8 base64url chars", () => {
+  assert.match(versionOf(z.object({ id: z.string() })), /^[A-Za-z0-9_-]{8}$/)
+})
+
+test("toElmModuleName names a module the way Builder.elm does", () => {
+  assert.equal(toElmModuleName([], "storePageProjection"), "StorePageProjection")
+  assert.equal(toElmModuleName(["api", "generated"], "user_account"), "Api.Generated.UserAccount")
+})
+
+test("toSchemaVersionsModule is byte-stable: keys sorted, whatever order they came in", () => {
+  const a = toSchemaVersionsModule(["src/a.ts"], { "B.Thing": "bbbbbbbb", A: "aaaaaaaa" })
+  const b = toSchemaVersionsModule(["src/a.ts"], { A: "aaaaaaaa", "B.Thing": "bbbbbbbb" })
+  assert.equal(a, b)
+  assert.equal(
+    a,
+    [
+      "// generated by typewriter from src/a.ts: do not edit.",
+      "// each generated Elm module's `schemaVersion`, by module name.",
+      "export const schemaVersions = {",
+      '  "A": "aaaaaaaa",',
+      '  "B.Thing": "bbbbbbbb",',
+      "} as const;",
+      "",
+    ].join("\n"),
+  )
+})

@@ -1,7 +1,7 @@
 {
   "type": "application",
   "source-directories": ["codegen", "src", "lib", "generated"],
-  "elm-version": "0.19.1",
+  "elm-version": "0.19.3",
   "dependencies": {
     "direct": {
       "cmditch/elm-bigint": "2.1.2",

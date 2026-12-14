@@ -16,20 +16,21 @@
     "test:watch": "concurrently \"pnpm test:elm:watch\" \"pnpm test:ts:watch\"",
     "typecheck:ts": "tsc --noEmit"
   },
-  "packageManager": "pnpm@11.17.0",
+  "packageManager": "pnpm@12.16.1",
   "devDependencies": {
     "@types/node": "^25.1.0",
     "chokidar": "^5.0.0",
     "chokidar-cli": "^3.0.0",
     "concurrently": "^9.2.1",
-    "elm-test": "0.19.1-revision17",
+    "elm-test": "0.19.3-0",
     "elm-tooling": "^1.17.0",
     "prettier": "^3.8.1",
     "tsx": "^4.21.0"
   },
   "dependencies": {
-    "elm": "0.19.1-6",
+    "elm": "0.19.3-0",
     "elm-codegen": "^0.6.3",
+    "safe-stable-stringify": "^2.5.0",
     "typescript": "^7.0.2",
     "zod": "^4.3.6"
   }

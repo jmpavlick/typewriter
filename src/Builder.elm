@@ -37,8 +37,26 @@ import String.Extra
 -- BUILD AN ELM FILE (or don't)
 
 
-build : List Import -> List String -> Ast.Decl -> ( ( String, List String ), Maybe Elm.File )
-build imports path ( moduleName, typedef ) =
+{-| a decl, and the version of its schema: a hash of its serialized zod, computed by typewriter's
+TS side (`schemaVersionOf`). the module it generates exposes it as `schemaVersion`.
+-}
+type alias VersionedDecl =
+    { schemaVersion : String
+    , decl : Ast.Decl
+    }
+
+
+build : List Import -> List String -> VersionedDecl -> ( ( String, List String ), Maybe Elm.File )
+build imports path { schemaVersion, decl } =
+    let
+        ( moduleName, typedef ) =
+            decl
+    in
+    buildDecl imports path schemaVersion moduleName typedef
+
+
+buildDecl : List Import -> List String -> String -> String -> Value -> ( ( String, List String ), Maybe Elm.File )
+buildDecl imports path schemaVersion moduleName typedef =
     let
         -- pre-pass: name every nested unit-variant union so the traversal can reference it
         -- and so we can hoist its declarations to the top of the module. a root-level union
@@ -57,11 +75,15 @@ build imports path ( moduleName, typedef ) =
                     -- nested inside its payloads
                     buildUnionTable seed <|
                         (Dict.toList du.variants
-                            |> List.concatMap (\( wire, payload ) -> collectUnions (String.Ext.toTypename wire) payload)
+                            |> List.concatMap (\( wire, payload ) -> collectUnions seed (String.Ext.toTypename wire) payload)
                         )
 
+                STaggedUnion variants ->
+                    -- same as a root discriminated union: it is `Value`, so only its payloads hoist
+                    buildUnionTable seed <| collectTaggedPayloads seed variants
+
                 _ ->
-                    buildUnionTable seed <| collectUnions (String.Ext.toTypename moduleName) typedef
+                    buildUnionTable seed <| collectUnions seed (String.Ext.toTypename moduleName) typedef
 
         ( typeErrs, typeDecls ) =
             List.Ext.partitionMapResult identity [ toTypeDecl table typedef ]
@@ -77,16 +99,234 @@ build imports path ( moduleName, typedef ) =
 
         buildFile =
             Elm.file (List.map (String.Extra.toTitleCase << String.Extra.camelize) <| List.concat [ path, [ moduleName ] ])
+
+        errs =
+            typeErrs ++ decoderErrs ++ encoderErrs
+
+        -- say where and what, not just that: fall back to the generic messages only when the
+        -- walk can't pin the failure on a node
+        messages =
+            if List.isEmpty errs then
+                []
+
+            else
+                case diagnose table typedef of
+                    [] ->
+                        errs
+
+                    located ->
+                        located
     in
-    ( ( moduleName, typeErrs ++ decoderErrs ++ encoderErrs )
+    ( ( moduleName, messages )
     , if List.length (typeDecls ++ decoderDecls) == 0 then
         Nothing
 
       else
         -- every type and alias up top, every decoder below, every encoder last: the shape
         -- of the data reads as one block without decoder pipelines interleaved
-        Just <| buildFile (typeDecls ++ hoisted.types ++ decoderDecls ++ hoisted.decoders ++ encoderDecls ++ hoisted.encoders)
+        Just <| buildFile (schemaVersionDecl schemaVersion :: typeDecls ++ hoisted.types ++ decoderDecls ++ hoisted.decoders ++ encoderDecls ++ hoisted.encoders)
     )
+
+
+{-| the module's schema version, first in the file: a writer keys what it stores by it, and a reader
+built from this module reads from the same key, so neither ever decodes the other shape
+-}
+schemaVersionDecl : String -> Elm.Declaration
+schemaVersionDecl schemaVersion =
+    Elm.declaration "schemaVersion" (Elm.withType Type.string (Elm.string schemaVersion))
+
+
+
+-- DIAGNOSIS
+
+
+{-| where a failed decl went wrong: each deepest node that the type, decoder, or encoder mapping
+can't handle (whichever fails first), as "at <path>: <what>". paths read like accessors: `.field`,
+`[]` for an element, `{}` for a record value, `.0` for a tuple slot, `|variant` for a union option.
+a root union is its module's `Value` itself, so only its options are walked.
+-}
+diagnose : UnionTable -> Ast.Value -> List String
+diagnose table typedef =
+    let
+        failuresWith : (Ast.Value -> Bool) -> List ( String, Ast.Value )
+        failuresWith maps =
+            case typedef of
+                SDiscriminatedUnion du ->
+                    Dict.toList du.variants
+                        |> List.concatMap (\( wire, payload ) -> deepestFailures maps ("|" ++ wire) payload)
+
+                STaggedUnion variants ->
+                    taggedChildren variants
+                        |> List.concatMap (\( segment, arg ) -> deepestFailures maps segment arg)
+
+                SUnion variants ->
+                    case toUnitUnion variants of
+                        Ok _ ->
+                            []
+
+                        Err _ ->
+                            [ ( "", typedef ) ]
+
+                _ ->
+                    deepestFailures maps "" typedef
+
+        firstNonEmpty candidates =
+            case candidates of
+                [] ->
+                    []
+
+                next :: rest ->
+                    case next () of
+                        [] ->
+                            firstNonEmpty rest
+
+                        found ->
+                            found
+    in
+    firstNonEmpty
+        [ \_ -> failuresWith (mapsWith (typeAnnotationAttrs table))
+        , \_ -> failuresWith (mapsWith (decoderExprAttrs table))
+        , \_ -> failuresWith (mapsWith (encoderExprAttrs table))
+        ]
+        |> List.map
+            (\( at, value ) ->
+                (if String.isEmpty at then
+                    "at the root: "
+
+                 else
+                    "at " ++ at ++ ": "
+                )
+                    ++ describeUnsupported value
+            )
+
+
+mapsWith : List (Ast.Attr a) -> Ast.Value -> Bool
+mapsWith attrs value =
+    case Ast.optPara attrs value of
+        Just _ ->
+            True
+
+        Nothing ->
+            False
+
+
+{-| descend only into nodes that fail to map, so a failure is reported once, where it starts, and
+not again at every ancestor it poisons. a failing node none of whose children fail is the culprit.
+-}
+deepestFailures : (Ast.Value -> Bool) -> String -> Ast.Value -> List ( String, Ast.Value )
+deepestFailures maps at value =
+    if maps value then
+        []
+
+    else
+        case List.concatMap (\( segment, child ) -> deepestFailures maps (at ++ segment) child) (childrenOf value) of
+            [] ->
+                [ ( at, value ) ]
+
+            deeper ->
+                deeper
+
+
+{-| a node's children, each with the path segment that reaches it. a union's literal options are
+leaves of the union itself (they only map as part of it), so they're not walked.
+-}
+childrenOf : Ast.Value -> List ( String, Ast.Value )
+childrenOf value =
+    case value of
+        SOptional inner ->
+            [ ( "", inner ) ]
+
+        SNullable inner ->
+            [ ( "", inner ) ]
+
+        SArray inner ->
+            [ ( "[]", inner ) ]
+
+        SSet inner ->
+            [ ( "[]", inner ) ]
+
+        STuple items ->
+            List.indexedMap (\i item -> ( "." ++ String.fromInt i, item )) items
+
+        SRecord inner ->
+            [ ( "{}", inner ) ]
+
+        SEnumRecord _ inner ->
+            [ ( "{}", inner ) ]
+
+        SObject fields ->
+            Dict.toList fields |> List.map (\( k, v ) -> ( "." ++ k, v ))
+
+        SUnion variants ->
+            Dict.toList variants
+                |> List.concatMap (\( k, args ) -> List.map (\arg -> ( "|" ++ k, arg )) args)
+                |> List.filter (not << isLiteral << Tuple.second)
+
+        SDiscriminatedUnion du ->
+            Dict.toList du.variants |> List.map (\( k, v ) -> ( "|" ++ k, v ))
+
+        STaggedUnion variants ->
+            taggedChildren variants
+
+        _ ->
+            []
+
+
+{-| a tagged union's payload items, each at its variant and wire slot: `|GotItems.1` is the first
+item after the tag in `["GotItems", items]`
+-}
+taggedChildren : Dict String (List Ast.Value) -> List ( String, Ast.Value )
+taggedChildren variants =
+    Dict.toList variants
+        |> List.concatMap
+            (\( wire, args ) ->
+                List.indexedMap (\i arg -> ( "|" ++ wire ++ "." ++ String.fromInt (i + 1), arg )) args
+            )
+
+
+isLiteral : Ast.Value -> Bool
+isLiteral value =
+    case value of
+        SLiteralString _ ->
+            True
+
+        SLiteralInt _ ->
+            True
+
+        SLiteralBool _ ->
+            True
+
+        _ ->
+            False
+
+
+describeUnsupported : Ast.Value -> String
+describeUnsupported value =
+    case value of
+        SUnimplemented "union (unsupported shape)" ->
+            "z.union whose options are neither all literals nor objects sharing a literal discriminator"
+
+        SUnimplemented "record (keys other than string or enum)" ->
+            "z.record keyed by something other than a string or an enum"
+
+        SUnimplemented "map (non-string keys)" ->
+            "z.map with non-string keys (they can't be JSON object keys)"
+
+        SUnimplemented kind ->
+            "z." ++ kind ++ " isn't supported"
+
+        SSet _ ->
+            "z.set of a non-comparable element (Elm's Set needs String, Int or Float)"
+
+        SUnion variants ->
+            if List.all isLiteral (List.concat (Dict.values variants)) then
+                "z.union of literals with mixed wire types (string/int/bool)"
+
+            else
+                "z.union whose options aren't all literals, and share no literal discriminator"
+
+        _ ->
+            "can't be generated"
 
 
 
@@ -179,7 +419,17 @@ typeAnnotationAttrs table =
             else
                 always Nothing
         )
-    , Ast.onRecord (always (Maybe.map <| Type.dict Type.string))
+    -- a string-keyed record whose value is an object references its hoisted alias, so the row
+    -- gets a name (`search_overrides` -> `Dict String SearchOverride`)
+    , Ast.onRecord
+        (\inner ann ->
+            case lookupRecordValue table inner of
+                Just info ->
+                    Just (Type.dict Type.string (Type.named [] info.name))
+
+                Nothing ->
+                    Maybe.map (Type.dict Type.string) ann
+        )
 
     -- an enum-keyed record inlines as a record with one field per enum key, each
     -- referencing the hoisted alias for the value type (re-wrapped in `Maybe` when the
@@ -201,18 +451,23 @@ typeAnnotationAttrs table =
                     )
         )
     , Ast.onObject
-        (\_ dictOfMaybeAnnotations ->
-            dictOfMaybeAnnotations
-                |> Dict.toList
-                |> List.foldr
-                    (\( k, maybeAnnotation ) acc ->
-                        -- the WIRE key can be anything JSON allows ("_id"); the Elm field name
-                        -- can't. Sanitize the field name only — the decoder still reads the raw
-                        -- wire key (see toObjectDecoder), so only the record's spelling changes.
-                        Maybe.map2 (\annotation rest -> ( String.Ext.toValidIdentifier k, annotation ) :: rest) maybeAnnotation acc
-                    )
-                    (Just [])
-                |> Maybe.map Type.record
+        (\rawFields dictOfMaybeAnnotations ->
+            case lookupImportedObject table rawFields of
+                Just info ->
+                    Just (infoType info)
+
+                Nothing ->
+                    dictOfMaybeAnnotations
+                        |> Dict.toList
+                        |> List.foldr
+                            (\( k, maybeAnnotation ) acc ->
+                                -- the WIRE key can be anything JSON allows ("_id"); the Elm field name
+                                -- can't. Sanitize the field name only — the decoder still reads the raw
+                                -- wire key (see toObjectDecoder), so only the record's spelling changes.
+                                Maybe.map2 (\annotation rest -> ( String.Ext.toValidIdentifier k, annotation ) :: rest) maybeAnnotation acc
+                            )
+                            (Just [])
+                        |> Maybe.map Type.record
         )
 
     -- a nested unit-variant union resolves to a reference to its hoisted top-level type
@@ -224,6 +479,11 @@ typeAnnotationAttrs table =
     , Ast.onDiscriminatedUnion
         (\du _ ->
             lookupDiscriminated table du
+                |> Maybe.map infoType
+        )
+    , Ast.onTaggedUnion
+        (\variants _ ->
+            lookupTagged table variants
                 |> Maybe.map infoType
         )
     ]
@@ -241,6 +501,9 @@ toTypeDecl table value =
 
         SDiscriminatedUnion du ->
             discriminatedUnionTypeDecl table "Value" "" du
+
+        STaggedUnion variants ->
+            taggedUnionTypeDecl table "Value" "" variants
 
         _ ->
             value
@@ -347,6 +610,9 @@ importTable =
                 SDiscriminatedUnion du ->
                     entry (discriminatedKey du) (HoistDiscriminated du)
 
+                STaggedUnion variants ->
+                    entry (taggedKey variants) (HoistTagged variants)
+
                 _ ->
                     entry (enumRecordKey value) (HoistEnumRecordValue value)
         )
@@ -354,12 +620,14 @@ importTable =
 
 
 {-| the flavors of hoistable named declaration: a payload-free unit union (z.literal/z.enum),
-a discriminated union whose variants carry object payloads, or the value type of an
-enum-keyed record (hoisted so the inlined record's fields can reference it by name)
+a discriminated union whose variants carry object payloads, a tagged-tuple union whose variants
+carry positional payloads, or the value type of an enum-keyed record (hoisted so the inlined
+record's fields can reference it by name)
 -}
 type HoistedKind
     = HoistUnit (List UnitVariant)
     | HoistDiscriminated { discriminator : String, variants : Dict String Ast.Value }
+    | HoistTagged (Dict String (List Ast.Value))
     | HoistEnumRecordValue Ast.Value
 
 
@@ -450,6 +718,9 @@ valueKey value =
         SDiscriminatedUnion du ->
             "disc(" ++ du.discriminator ++ ";" ++ (Dict.toList du.variants |> List.map (\( k, v ) -> k ++ ":" ++ valueKey v) |> String.join ",") ++ ")"
 
+        STaggedUnion variants ->
+            "tag(" ++ (Dict.toList variants |> List.map (\( k, vs ) -> k ++ ":" ++ (List.map valueKey vs |> String.join "+")) |> String.join ",") ++ ")"
+
         SLiteralString s ->
             "ls:" ++ s
 
@@ -481,6 +752,13 @@ unitKey units =
 discriminatedKey : { discriminator : String, variants : Dict String Ast.Value } -> String
 discriminatedKey du =
     valueKey (SDiscriminatedUnion du)
+
+
+{-| structural key for a tagged-tuple union
+-}
+taggedKey : Dict String (List Ast.Value) -> String
+taggedKey variants =
+    valueKey (STaggedUnion variants)
 
 
 {-| canonical structural identity for a unit union, independent of where it appears
@@ -532,6 +810,31 @@ lookupDiscriminated table du =
     Dict.get (discriminatedKey du) table
 
 
+{-| an object that is structurally identical to an IMPORTED module's root object references that
+module (`LocaleStore.Value`) instead of inlining the record. imports only: a local object keeps
+inlining, even where an enum record's value alias happens to share its shape.
+-}
+lookupImportedObject : UnionTable -> Dict String Ast.Value -> Maybe UnionInfo
+lookupImportedObject table fields =
+    Dict.get (enumRecordKey (SObject fields)) table
+        |> Maybe.andThen
+            (\info ->
+                case info.home of
+                    Imported _ ->
+                        Just info
+
+                    Local ->
+                        Nothing
+            )
+
+
+{-| look up the hoisted type for a tagged-tuple union
+-}
+lookupTagged : UnionTable -> Dict String (List Ast.Value) -> Maybe UnionInfo
+lookupTagged table variants =
+    Dict.get (taggedKey variants) table
+
+
 {-| an enum record's value type, with a `.optional()` wrapper stripped off: the optionality
 belongs to the KEYS of the inlined record (each field becomes a `Maybe`), so the hoisted
 alias describes the present value
@@ -566,28 +869,54 @@ lookupEnumRecordValue table inner =
         |> Maybe.map (\info -> ( info, optional ))
 
 
+{-| look up the hoisted alias for a string-keyed record's value type; only object values are
+hoisted (see collectUnions), so anything else inlines as before
+-}
+lookupRecordValue : UnionTable -> Ast.Value -> Maybe UnionInfo
+lookupRecordValue table inner =
+    case inner of
+        SObject _ ->
+            Dict.get (enumRecordKey inner) table
+
+        _ ->
+            Nothing
+
+
 {-| walk the AST collecting every hoistable union (unit or discriminated), carrying a
 breadcrumb-derived suggested name (an object field contributes its field name; wrapper nodes
 pass through). Returns collected entries in a stable order.
 -}
-collectUnions : String -> Ast.Value -> List Collected
-collectUnions suggested value =
+collectUnions : UnionTable -> String -> Ast.Value -> List Collected
+collectUnions seed suggested value =
     case value of
         SObject dict ->
-            Dict.toList dict
-                |> List.concatMap (\( k, v ) -> collectUnions (String.Ext.toTypename k) v)
+            case lookupImportedObject seed dict of
+                -- rendered as `Mod.Value`: whatever it nests is declared in that module, not here
+                Just _ ->
+                    []
+
+                Nothing ->
+                    Dict.toList dict
+                        |> List.concatMap (\( k, v ) -> collectUnions seed (String.Ext.toTypename k) v)
 
         SArray inner ->
-            collectUnions suggested inner
+            collectUnions seed suggested inner
 
         SSet inner ->
-            collectUnions suggested inner
+            collectUnions seed suggested inner
 
         STuple items ->
-            List.concatMap (collectUnions suggested) items
+            List.concatMap (collectUnions seed suggested) items
 
         SRecord inner ->
-            collectUnions suggested inner
+            case inner of
+                SObject _ ->
+                    -- same naming as an enum record's value: the field is plural, the alias names one value
+                    { key = enumRecordKey inner, suggested = String.Ext.singularize suggested, kind = HoistEnumRecordValue inner }
+                        :: collectUnions seed suggested inner
+
+                _ ->
+                    collectUnions seed suggested inner
 
         SEnumRecord _ inner ->
             -- register the (unwrapped) value type for hoisting under the breadcrumb name,
@@ -599,13 +928,13 @@ collectUnions suggested value =
             -- the alias names ONE value of the record ("UnitGroup"), while the field
             -- holding the record is naturally plural ("unit_groups") — singularize
             { key = enumRecordKey unwrapped, suggested = String.Ext.singularize suggested, kind = HoistEnumRecordValue unwrapped }
-                :: collectUnions suggested unwrapped
+                :: collectUnions seed suggested unwrapped
 
         SOptional inner ->
-            collectUnions suggested inner
+            collectUnions seed suggested inner
 
         SNullable inner ->
-            collectUnions suggested inner
+            collectUnions seed suggested inner
 
         SUnion variants ->
             case toUnitUnion variants of
@@ -616,18 +945,31 @@ collectUnions suggested value =
                     -- structural union (not yet code-generable): still recurse into its
                     -- option payloads in case a generatable union is nested deeper
                     Dict.toList variants
-                        |> List.concatMap (\( _, args ) -> List.concatMap (collectUnions suggested) args)
+                        |> List.concatMap (\( _, args ) -> List.concatMap (collectUnions seed suggested) args)
 
         SDiscriminatedUnion du ->
             -- register the discriminated union itself, then recurse into payloads so any
             -- nested unions there (e.g. a z.enum field) are hoisted too
             { key = discriminatedKey du, suggested = suggested, kind = HoistDiscriminated du }
                 :: (Dict.toList du.variants
-                        |> List.concatMap (\( wire, payload ) -> collectUnions (String.Ext.toTypename wire) payload)
+                        |> List.concatMap (\( wire, payload ) -> collectUnions seed (String.Ext.toTypename wire) payload)
                    )
+
+        STaggedUnion variants ->
+            -- register the union itself, then recurse into its payloads like a discriminated union's
+            { key = taggedKey variants, suggested = suggested, kind = HoistTagged variants }
+                :: collectTaggedPayloads seed variants
 
         _ ->
             []
+
+
+{-| the hoistable unions inside a tagged union's payloads, each named after its variant's tag
+-}
+collectTaggedPayloads : UnionTable -> Dict String (List Ast.Value) -> List Collected
+collectTaggedPayloads seed variants =
+    Dict.toList variants
+        |> List.concatMap (\( wire, args ) -> List.concatMap (collectUnions seed (String.Ext.toTypename wire)) args)
 
 
 {-| assign a unique Elm type name to each distinct structural union. structurally identical
@@ -754,6 +1096,29 @@ hoistedUnionDecls table =
                             Err _ ->
                                 { types = [], decoders = [], encoders = [] }
 
+                    HoistTagged variants ->
+                        case taggedUnionTypeDecl table name name variants of
+                            Ok typeDecl ->
+                                { types = [ typeDecl ]
+                                , decoders =
+                                    case taggedUnionDecoder table name name variants of
+                                        Ok dec ->
+                                            [ Elm.declaration (decoderName name) dec ]
+
+                                        Err _ ->
+                                            []
+                                , encoders =
+                                    case taggedUnionEncoder table name name variants of
+                                        Ok enc ->
+                                            [ Elm.declaration (encoderName name) enc ]
+
+                                        Err _ ->
+                                            []
+                                }
+
+                            Err _ ->
+                                { types = [], decoders = [], encoders = [] }
+
                     HoistEnumRecordValue value ->
                         case Ast.optPara (typeAnnotationAttrs table) value of
                             Just ann ->
@@ -840,6 +1205,101 @@ discriminatedUnionDecoder table typeName prefix du =
                                 }
                         )
                         (GD.field du.discriminator GD.string)
+            )
+
+
+
+
+-- TAGGED-TUPLE UNIONS (z.union of z.tuples that each lead with a z.literal)
+-- the wire is a JSON array, `["GotItems", items]`: slot 0 is the tag, every later slot one
+-- positional constructor argument. a tag-only tuple is a bare constructor.
+
+
+{-| `type Value = GotItems (List Item) | Moved Int Int | SignedOut` from a tagged-tuple union
+-}
+taggedUnionTypeDecl : UnionTable -> String -> String -> Dict String (List Ast.Value) -> Result String Elm.Declaration
+taggedUnionTypeDecl table typeName prefix variants =
+    variants
+        |> Dict.toList
+        |> List.map
+            (\( wire, args ) ->
+                List.map (Ast.optPara (typeAnnotationAttrs table)) args
+                    |> sequenceMaybes
+                    |> Result.fromMaybe ("Could not map payload for tagged variant: " ++ wire)
+                    |> Result.map (Elm.variantWith (discriminantCtor prefix wire))
+            )
+        |> List.foldr (Result.map2 (::)) (Ok [])
+        |> Result.map (Elm.customType typeName)
+
+
+{-| `D.index 0 D.string |> D.andThen (\t -> case t of "Moved" -> D.succeed Moved |> andMap (D.index 1 D.int) ...)`
+-}
+taggedUnionDecoder : UnionTable -> String -> String -> Dict String (List Ast.Value) -> Result String Elm.Expression
+taggedUnionDecoder table typeName prefix variants =
+    variants
+        |> Dict.toList
+        |> List.map
+            (\( wire, args ) ->
+                List.map (Ast.optPara (decoderExprAttrs table)) args
+                    |> sequenceMaybes
+                    |> Result.fromMaybe ("Could not build decoder for tagged variant: " ++ wire)
+                    |> Result.map
+                        (\decoders ->
+                            ( wire
+                            , pipeline (GD.succeed (Elm.val (discriminantCtor prefix wire)))
+                                (List.indexedMap (\i dec -> GDE.andMap (GD.index (i + 1) dec)) decoders)
+                            )
+                        )
+            )
+        |> List.foldr (Result.map2 (::)) (Ok [])
+        |> Result.map
+            (\cases ->
+                Elm.withType (Type.named [] ("Json.Decode.Decoder " ++ typeName)) <|
+                    GD.andThen
+                        (\tag ->
+                            Elm.Case.string tag
+                                { cases = cases
+                                , otherwise = GD.fail "Unexpected tag for this union"
+                                }
+                        )
+                        (GD.index 0 GD.string)
+            )
+
+
+{-| `\value -> case value of Moved arg1 arg2 -> E.list identity [ E.string "Moved", E.int arg1, E.int arg2 ]` —
+the tag back in slot 0, each argument in the slot the decoder reads it from
+-}
+taggedUnionEncoder : UnionTable -> String -> String -> Dict String (List Ast.Value) -> Result String Elm.Expression
+taggedUnionEncoder table typeName prefix variants =
+    variants
+        |> Dict.toList
+        |> List.map
+            (\( wire, args ) ->
+                List.map (Ast.optPara (encoderExprAttrs table)) args
+                    |> sequenceMaybes
+                    |> Result.fromMaybe ("Could not build encoder for tagged variant: " ++ wire)
+                    |> Result.map
+                        (\nodes ->
+                            Elm.Case.branch
+                                (Elm.Arg.customType (discriminantCtor prefix wire) identity
+                                    |> Elm.Arg.items (List.indexedMap (\i _ -> Elm.Arg.var ("arg" ++ String.fromInt (i + 1))) nodes)
+                                )
+                                (\argExprs ->
+                                    GE.call_.list Gen.Basics.values_.identity
+                                        (Elm.list
+                                            (GE.string wire
+                                                :: List.map2 (\node arg -> Elm.apply node.encoder [ arg ]) nodes argExprs
+                                            )
+                                        )
+                                )
+                        )
+            )
+        |> List.foldr (Result.map2 (::)) (Ok [])
+        |> Result.map
+            (\branches ->
+                Elm.withType (Type.function [ Type.named [] typeName ] jsonValueAnn) <|
+                    Elm.fn (Elm.Arg.var "value")
+                        (\value -> Elm.Case.custom value (Type.named [] typeName) branches)
             )
 
 
@@ -1025,7 +1485,15 @@ decoderExprAttrs table =
             else
                 always Nothing
         )
-    , Ast.onRecord (\_ innerDecoder -> Maybe.map GD.dict innerDecoder)
+    , Ast.onRecord
+        (\inner innerDecoder ->
+            case lookupRecordValue table inner of
+                Just info ->
+                    Just (GD.dict (Elm.val (decoderName info.name)))
+
+                Nothing ->
+                    Maybe.map GD.dict innerDecoder
+        )
     , Ast.onEnumRecord
         (\keys inner _ ->
             lookupEnumRecordValue table inner
@@ -1033,19 +1501,24 @@ decoderExprAttrs table =
         )
     , Ast.onObject
         (\rawFields dictOfMaybeDecoders ->
-            dictOfMaybeDecoders
-                |> Dict.toList
-                |> List.foldr
-                    (\( fieldName, maybeDecoder ) acc ->
-                        Maybe.map2
-                            (\decoder rest ->
-                                ( fieldName, fieldKeyIsOptional fieldName rawFields, decoder ) :: rest
+            case lookupImportedObject table rawFields of
+                Just info ->
+                    Just (infoDecoder info)
+
+                Nothing ->
+                    dictOfMaybeDecoders
+                        |> Dict.toList
+                        |> List.foldr
+                            (\( fieldName, maybeDecoder ) acc ->
+                                Maybe.map2
+                                    (\decoder rest ->
+                                        ( fieldName, fieldKeyIsOptional fieldName rawFields, decoder ) :: rest
+                                    )
+                                    maybeDecoder
+                                    acc
                             )
-                            maybeDecoder
-                            acc
-                    )
-                    (Just [])
-                |> Maybe.map toObjectDecoder
+                            (Just [])
+                        |> Maybe.map toObjectDecoder
         )
 
     -- a nested unit-variant union decodes via a reference to its hoisted decoder
@@ -1057,6 +1530,11 @@ decoderExprAttrs table =
     , Ast.onDiscriminatedUnion
         (\du _ ->
             lookupDiscriminated table du
+                |> Maybe.map infoDecoder
+        )
+    , Ast.onTaggedUnion
+        (\variants _ ->
+            lookupTagged table variants
                 |> Maybe.map infoDecoder
         )
     ]
@@ -1072,6 +1550,10 @@ toDecoderDecl table value =
 
         SDiscriminatedUnion du ->
             discriminatedUnionDecoder table "Value" "" du
+                |> Result.map (Elm.declaration "decoder")
+
+        STaggedUnion variants ->
+            taggedUnionDecoder table "Value" "" variants
                 |> Result.map (Elm.declaration "decoder")
 
         _ ->
@@ -1285,25 +1767,39 @@ encoderExprAttrs table =
             else
                 always Nothing
         )
-    , Ast.onRecord (\_ -> Maybe.map (wrapEnc (\enc -> Elm.apply GE.values_.dict [ Gen.Basics.values_.identity, enc ])))
+    , Ast.onRecord
+        (\inner innerNode ->
+            Maybe.map (wrapEnc (\enc -> Elm.apply GE.values_.dict [ Gen.Basics.values_.identity, enc ])) <|
+                case lookupRecordValue table inner of
+                    Just info ->
+                        Just (leafEnc (Elm.val (encoderName info.name)))
+
+                    Nothing ->
+                        innerNode
+        )
     , Ast.onEnumRecord
         (\keys inner _ ->
             lookupEnumRecordValue table inner
                 |> Maybe.map (\( info, optional ) -> enumRecordEncoder keys optional info)
         )
     , Ast.onObject
-        (\_ dictOfMaybeEncoders ->
-            dictOfMaybeEncoders
-                |> Dict.toList
-                |> List.foldr
-                    (\( fieldName, maybeEncoder ) acc ->
-                        Maybe.map2
-                            (\encoder rest -> ( fieldName, encoder ) :: rest)
-                            maybeEncoder
-                            acc
-                    )
-                    (Just [])
-                |> Maybe.map toObjectEncoder
+        (\rawFields dictOfMaybeEncoders ->
+            case lookupImportedObject table rawFields of
+                Just info ->
+                    Just (leafEnc (infoEncoder info))
+
+                Nothing ->
+                    dictOfMaybeEncoders
+                        |> Dict.toList
+                        |> List.foldr
+                            (\( fieldName, maybeEncoder ) acc ->
+                                Maybe.map2
+                                    (\encoder rest -> ( fieldName, encoder ) :: rest)
+                                    maybeEncoder
+                                    acc
+                            )
+                            (Just [])
+                        |> Maybe.map toObjectEncoder
         )
 
     -- a nested unit-variant union encodes via a reference to its hoisted encoder
@@ -1315,6 +1811,11 @@ encoderExprAttrs table =
     , Ast.onDiscriminatedUnion
         (\du _ ->
             lookupDiscriminated table du
+                |> Maybe.map (leafEnc << infoEncoder)
+        )
+    , Ast.onTaggedUnion
+        (\variants _ ->
+            lookupTagged table variants
                 |> Maybe.map (leafEnc << infoEncoder)
         )
     ]
@@ -1330,6 +1831,10 @@ toEncoderDecl table value =
 
         SDiscriminatedUnion du ->
             discriminatedUnionEncoder table "Value" "" du
+                |> Result.map (Elm.declaration "encoder")
+
+        STaggedUnion variants ->
+            taggedUnionEncoder table "Value" "" variants
                 |> Result.map (Elm.declaration "encoder")
 
         _ ->
