@@ -7,12 +7,7 @@ import corpus, { imported } from "./tests/corpus.config.js"
 try {
   await runAll(imported, corpus)
 } catch (err) {
-  // runAll throws AggregateError when one or more sections fail; surface each, then
-  // exit non-zero so the failure can't pass silently.
-  if (err instanceof AggregateError) {
-    for (const e of err.errors) console.error(e)
-  } else {
-    console.error(err)
-  }
+  // runAll's AggregateError message already names every failure
+  console.error(err instanceof Error ? err.message : err)
   process.exit(1)
 }

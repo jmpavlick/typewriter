@@ -10,8 +10,9 @@ export const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.u
 
 /** reference another config's generated modules instead of regenerating them: each named export
  * of `from` (its module name, e.g. `Locale`) whose structure matches a nested type in this section
- * is referenced as `Locale.Value` — imported, not hoisted. only types typewriter hoists can match:
- * enums/literal unions, discriminated unions, and enum-keyed records' value types. */
+ * is referenced as `Locale.Value` — imported, not hoisted. what can match: enums/literal unions,
+ * discriminated unions, tagged-tuple unions, and objects (an import whose root is an object is
+ * referenced wherever a structurally identical object appears). */
 export type ConfigImport = {
   from: Config
   names: string[]
@@ -24,6 +25,10 @@ export type ConfigSection = {
   relativeOutdir: string
   outputModuleNamespace?: string[]
   imports?: ConfigImport[]
+  /** where to write this section's schema versions as a TS module (`export const schemaVersions`),
+   * relative to the launch dir like `relativeOutdir`. each generated module also exposes its own
+   * `schemaVersion : String`. */
+  relativeSchemaVersionsPaths?: string[]
   elmCodegenOverrides?: Partial<Pick<ElmCodegen.Config, "generatorModulePath" | "debug">>
 }
 
@@ -43,9 +48,8 @@ export const toConfig = ({ root = ".", sections }: ConfigParams): Config => ({
   workdirPath: path.join(root, ".typewriter"),
   sections,
   elmCodegenConfig: {
-    // elm-codegen's `debug: false` compiles the generator with --optimize, which rejects the
-    // generator's `Debug.log`s — so the generator only builds in debug mode
-    debug: true,
+    // `debug: false` compiles the generator with --optimize, which rejects any `Debug.*` in it
+    debug: false,
     cwd: path.join(packageRoot, "codegen"),
     generatorModulePath: "GenerateZodBindings.elm",
     outdir: "generated",

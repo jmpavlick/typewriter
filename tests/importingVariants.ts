@@ -12,4 +12,12 @@ export const importingPage = z.object({
   ]),
   slots: z.record(z.enum(["closet", "parking"]), z.object({ priority: z.int(), label: z.string() })),
   other: z.enum(["x", "y"]),
+  // a plain object that matches an imported root object references it, here from inside a
+  // tagged-tuple union's payload
+  events: z.array(
+    z.union([
+      z.tuple([z.literal("slotted"), z.object({ priority: z.int(), label: z.string() })]),
+      z.tuple([z.literal("cleared")]),
+    ]),
+  ),
 })

@@ -94,10 +94,24 @@ roleEncoder = ...
 
 ### The safety net
 
-If any schema uses something not yet supported, codegen writes a placeholder into an
-`AaaaaaaaaErrors` module **and the run fails with a non-zero exit** (see `assertNoErrorModule` in
-[`src/main.ts`](src/main.ts)) — listing exactly which schemas fell through. Nothing is ever silently
-half-generated. So the way to find out whether your schemas are fully supported is to just run it.
+A run always goes to completion: every section of every config runs, and every module that can be
+generated is. If any schema uses something not yet supported, the run then **fails with a non-zero
+exit**, naming each schema that couldn't be generated and the `.ts` file it came from:
+
+```
+typewriter: section "broken": 2 schema(s) in tests/broken.ts could not be generated
+
+  deep
+    - at .rows[].tags: z.set of a non-comparable element (Elm's Set needs String, Int or Float)
+  intersected
+    - at the root: z.intersection isn't supported
+```
+
+Each failure is reported once, at the node where it starts, with an accessor-style path: `.field`,
+`[]` for an element, `{}` for a record value, `.0` for a tuple slot, `|variant` for a union option.
+
+Nothing is ever silently half-generated, so the way to find out whether your schemas are fully
+supported is to just run it.
 
 ## What's supported
 
@@ -116,6 +130,9 @@ leaves (`nan` / `void` / `undefined` / `null`) all encode as `null`.
   (nested ones are hoisted to named top-level types and deduped by structure)
 - `z.nativeEnum` — string and numeric (numeric TS enums become int-valued unions)
 - `z.discriminatedUnion` — at the root or nested, with unions inside the payloads also hoisted
+- `z.union` of `z.tuple`s that each lead with a distinct string `z.literal` — a tagged union, at the
+  root or nested: `["Moved", 3, 4] | ["SignedOut"]` → `type Value = Moved Int Int | SignedOut`. the
+  wire stays a JSON array; the literal is the constructor, the rest of the tuple its arguments
 - `.default()` / `.catch()` — transparently unwrapped to the inner type
 - Object transformers (`.partial()`, `.extend()`, `.pick()`, `.omit()`) — resolve to plain objects
 
@@ -123,7 +140,8 @@ Not supported yet (these fail the run, by design — see the safety net above):
 
 - `z.set` / `z.map` with a non-comparable element / non-string key
 - Mixed-wire literal unions (e.g. `z.literal(["a", 1])`)
-- `z.union` of non-literal, non-object options, or object unions without a discriminant
+- `z.union` of anything else: non-literal, non-object options that aren't literal-led tuples, or
+  object unions without a discriminant
 - `z.intersection`, `z.lazy` / recursive schemas
 
 ## Tests
@@ -134,7 +152,7 @@ pnpm test:watch    # both, in watch mode
 ```
 
 `tests/schemaVariants.ts` is the example corpus and the integration-test fixture: `pnpm test`
-regenerates it and fails if anything lands in the error module, so it doubles as a regression guard
+regenerates it and fails if any schema can't be generated, so it doubles as a regression guard
 for the supported-construct list above.
 
 ## Layout

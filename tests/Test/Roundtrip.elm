@@ -43,6 +43,8 @@ import IntegrationTests.StringMap
 import IntegrationTests.StringNativeEnum
 import IntegrationTests.StringSet
 import IntegrationTests.SystemUser
+import IntegrationTests.TaggedTupleInObject
+import IntegrationTests.TaggedTupleUnion
 import IntegrationTests.TripleTuple
 import IntegrationTests.TupleInObject
 import IntegrationTests.UnderscoreFields
@@ -171,6 +173,10 @@ suite =
                 , channel = IntegrationTests.SharedChannel.Sms { phone = "555" }
                 , locale = IntegrationTests.SharedLocale.EnUS
                 , other = IntegrationTests.ImportingPage.OtherY
+                , events =
+                    [ IntegrationTests.ImportingPage.EventsSlotted { label = "closet", priority = 1 }
+                    , IntegrationTests.ImportingPage.EventsCleared
+                    ]
                 , slots =
                     { closet = { label = "closet", priority = 1 }
                     , parking = { label = "parking", priority = 2 }
@@ -233,6 +239,22 @@ suite =
                         }
                     }
                 )
+            , law "root tagged-tuple union, one argument"
+                IntegrationTests.TaggedTupleUnion.encoder
+                IntegrationTests.TaggedTupleUnion.decoder
+                (IntegrationTests.TaggedTupleUnion.GotItems [ { id = 1, name = "one" }, { id = 2, name = "two" } ])
+            , law "root tagged-tuple union, several arguments"
+                IntegrationTests.TaggedTupleUnion.encoder
+                IntegrationTests.TaggedTupleUnion.decoder
+                (IntegrationTests.TaggedTupleUnion.Moved 3 -4)
+            , law "root tagged-tuple union, tag only"
+                IntegrationTests.TaggedTupleUnion.encoder
+                IntegrationTests.TaggedTupleUnion.decoder
+                IntegrationTests.TaggedTupleUnion.SignedOut
+            , law "tagged-tuple union hoisted from an object field"
+                IntegrationTests.TaggedTupleInObject.encoder
+                IntegrationTests.TaggedTupleInObject.decoder
+                { id = "e1", event = IntegrationTests.TaggedTupleInObject.EventOpened "door" }
             , law "root discriminated union, plain variant"
                 IntegrationTests.SystemUser.encoder
                 IntegrationTests.SystemUser.decoder
