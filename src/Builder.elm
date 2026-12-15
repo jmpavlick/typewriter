@@ -1449,12 +1449,10 @@ decoderExprAttrs table =
 
     -- nodes
     , Ast.onNullableOrOptionalFlat
-        (\dec ->
-            GD.oneOf
-                [ GD.maybe dec
-                , GD.nullable dec
-                ]
-        )
+        -- `null` is `Nothing`; anything else must decode. never `D.maybe`, which turns ANY failure
+        -- of `dec` into `Nothing` and so silently swallows malformed values. key absence is the
+        -- containing object's concern (see `optionalKeyField`), not the value decoder's.
+        GD.nullable
     , Ast.onArray (\_ innerDecoder -> Maybe.map GD.list innerDecoder)
     , Ast.onTuple
         (\_ items ->
@@ -1581,17 +1579,20 @@ fieldKeyIsOptional name rawFields =
             False
 
 
-{-| `D.oneOf [ D.field name valueDecoder, D.succeed Nothing ]` — for an OPTIONAL key: an absent
-key yields `Nothing`, a present key runs the value decoder (which already tolerates a null value,
-being `oneOf [ maybe, nullable ]`). without this a `.optional()` field compiled to a bare
-`D.field`, which DEMANDS the key and so failed to decode whenever the key was simply missing.
+{-| `D.map (Maybe.andThen identity) (Dx.optionalField name valueDecoder)` — for an OPTIONAL key,
+whose `valueDecoder` is already `Decoder (Maybe a)` (the `nullable` from onNullableOrOptionalFlat).
+an absent key yields `Nothing`; a present key MUST decode, so a null value is `Nothing` and a
+malformed one fails. the join keeps the result flat (`Maybe a`, not `Maybe (Maybe a)`).
+
+never `D.oneOf [ D.field name valueDecoder, D.succeed Nothing ]`: a present-but-malformed value
+falls through to the `succeed` and decodes as `Nothing`, silently dropping the data.
+
 -}
 optionalKeyField : String -> Elm.Expression -> Elm.Expression
 optionalKeyField name valueDecoder =
-    GD.oneOf
-        [ GD.field name valueDecoder
-        , GD.succeed Gen.Maybe.make_.nothing
-        ]
+    GD.call_.map
+        (Elm.apply Gen.Maybe.values_.andThen [ Gen.Basics.values_.identity ])
+        (GDE.optionalField name valueDecoder)
 
 
 {-| decoder for an enum-keyed record, targeting the inline Elm record whose fields are the
@@ -1607,11 +1608,7 @@ enumRecordDecoder keys optional info =
 
         fieldDecoder key =
             if optional then
-                optionalKeyField key <|
-                    GD.oneOf
-                        [ GD.maybe valueDecoder
-                        , GD.nullable valueDecoder
-                        ]
+                optionalKeyField key (GD.nullable valueDecoder)
 
             else
                 GD.field key valueDecoder

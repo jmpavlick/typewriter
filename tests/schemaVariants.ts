@@ -439,3 +439,12 @@ export const enumRecordToplevel = z.record(
 export const partialEnumRecordInObject = z.object({
   headings: z.partialRecord(z.enum(["main", "footer"]), z.object({ text: z.string() })),
 })
+
+// strict optionals: an absent key or a null value decodes to Nothing, but a PRESENT, non-null,
+// malformed value must fail the decode instead of silently becoming Nothing (the shape of a
+// projection's optional `hours` record whose `opens_at` timestamp was garbage)
+export const strictOptionals = z.object({
+  hours: z.object({ opens_at: z.iso.datetime() }).optional(),
+  note: z.string().nullable(),
+  label: z.string().optional().nullable(),
+})
